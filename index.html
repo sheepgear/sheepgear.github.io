@@ -1334,6 +1334,8 @@ body{padding-bottom:calc(80px + env(safe-area-inset-bottom))}
 .alt-cal-info{font-size:11px;color:var(--text-muted);line-height:1.5}
 .alt-datum-row select{flex:1;min-width:0;border:1px solid var(--border);background:var(--bg);color:var(--text);border-radius:10px;padding:10px 12px;font-size:14px;font-family:var(--f-b)}
 .alt-diag{font-family:var(--f-m);font-size:10px;line-height:1.6;white-space:pre-wrap;border-top:1px dashed var(--border);padding-top:8px}
+.alt-auto-cal{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-muted);min-height:32px;cursor:pointer}
+.alt-auto-cal input{width:16px;height:16px;accent-color:var(--accent);flex-shrink:0}
 .alt-value.alt-placeholder,.alt-tape-readout .alt-value.alt-placeholder{color:var(--text-muted);opacity:.72}
 .alt-cal-actions{display:flex;gap:8px;flex-wrap:wrap}
 .alt-metric-cfg{display:none;border:1px solid var(--border);border-radius:14px;padding:12px;background:var(--surface);gap:10px}
@@ -1596,8 +1598,9 @@ body{padding-bottom:calc(80px + env(safe-area-inset-bottom))}
         </select>
       </div>
       <div class="alt-cal-info alt-diag" id="altDiagInfo"></div>
+      <label class="alt-auto-cal"><input type="checkbox" id="altAutoCalChk" onchange="altSetAutoCal(this.checked)"> 自动 DEM 校准（默认关；大偏移只给建议）</label>
       <div class="alt-cal-actions">
-        <button class="alt-btn" type="button" id="altCalAutoBtn" onclick="altAutoCalibrate(true)">用 DEM 自动校准</button>
+        <button class="alt-btn" type="button" id="altCalAutoBtn" onclick="altAutoCalibrate(true)">用 DEM 校准</button>
         <button class="alt-btn danger" type="button" id="altCalClearBtn" onclick="altClearCalibration()">清除校准</button>
       </div>
     </div>
@@ -10440,6 +10443,7 @@ var DEFAULT_CFG = {
   altimeterCounty: null,        // 实时海拔仪表最近县名缓存 {county, city, province, lat, lng, at}（live-altimeter）
   altimeterDatum: 'auto',       // 高度基准：auto / ellipsoid / msl（add-altitude-datum-relocate）
   altimeterDatumInferred: null, // 在线 DEM 自学习得到的基准（auto 时优先于 UA）
+  altimeterAutoCal: false,      // 自动套用 DEM 校准（默认关；大偏移只给建议）
   altimeterLastFix: null,       // 上次有效读数 {alt, lat, lng, accuracy, at}（add-altitude-datum-relocate）
   altimeterMetrics: null,       // 仪表显示指标 ID 数组（null=全部现有指标；add-altimeter-dashboard-config）
   altimeterLayout: 'full',      // 仪表指标密度 compact / full（add-altimeter-dashboard-config）
@@ -12338,6 +12342,7 @@ var ALT_NO_FIX_HINT_MS = 30000      // 长时间无定位提示
 var ALT_WATCHDOG_MS = 60000         // 无定位 watchdog：重启 watch
 var ALT_RELOCATE_THROTTLE_MS = 3000 // 「再次定位」防抖
 var ALT_LAST_FIX_SAVE_MS = 30000    // 上次读数落库节流
+var ALT_DEM_MAX_AUTO_OFFSET = 10    // DEM 与 GPS 偏移超过该值：自动模式只给建议，手动作业需确认
 var ALT_COUNTY_MAX_KM = 30          // 县名缓存可用半径（离线）
 var ALT_COUNTY_REFRESH_MS = 10 * 60 * 1000   // 在线县名刷新间隔
 var ALT_COUNTY_MOVE_KM = 2          // 移动超过该距离才重新取县名
@@ -13120,6 +13125,7 @@ function altNewState() {
     usingLastFix: false,
     lastFix: null,
     lastFixAlt: null,
+    demSuggestion: null,
     searchStartedAt: 0,
     watchdogTimer: null,
     watchdogCount: 0,
@@ -13232,6 +13238,7 @@ function altSaveCalibration(cal) {
 
 function altScheduleAutoCal() {
   if (!altOpen || altState.demBusy || altState.autoCalAttempted || altState.autoCalScheduled) return
+  if (typeof appConfig === 'undefined' || !appConfig || appConfig.altimeterAutoCal !== true) return
   if (altState.calibration && altState.calValid.valid) return
   if (altState.smooth == null || altState.lat == null) return
   altState.autoCalScheduled = true
@@ -13246,6 +13253,7 @@ function altAutoCalibrate(force) {
   if (!altOpen) return
   if (altState.demBusy) return
   if (!force && altState.autoCalAttempted) return
+  if (!force && (typeof appConfig === 'undefined' || !appConfig || appConfig.altimeterAutoCal !== true)) return
   if (altState.smooth == null || altState.lat == null) {
     if (force && typeof toast === 'function') toast('请先等待定位完成')
     return
@@ -13288,6 +13296,30 @@ function altAutoCalibrate(force) {
       altRender()
       return
     }
+    altState.demSuggestion = {
+      gps: Math.round(gps * 10) / 10,
+      dem: Math.round(dem * 10) / 10,
+      offset: Math.round(off * 10) / 10,
+      at: Date.now(),
+      applied: false
+    }
+    if (Math.abs(off) > ALT_DEM_MAX_AUTO_OFFSET) {
+      if (!force) {
+        altState.calHint = 'DEM 与 GPS 差 ' + (off >= 0 ? '+' : '') + off.toFixed(1) +
+          ' m，未自动应用；可在校准面板手动确认'
+        altRender()
+        return
+      }
+      var msg = 'DEM 海拔 ' + Math.round(dem) + ' m，当前 GPS ' + Math.round(gps) +
+        ' m，偏移 ' + (off >= 0 ? '+' : '') + off.toFixed(1) + ' m。\n' +
+        '应用后显示 DEM 值；如果 DEM 与实地不符，请取消。'
+      if (typeof confirm === 'function' && !confirm(msg)) {
+        altState.calHint = '已取消 DEM 校准'
+        altRender()
+        return
+      }
+    }
+    altState.demSuggestion.applied = true
     // 在线自学习基准：off = DEM − raw；若 raw 为椭球高则 off ≈ −N，若已是海平面则 off ≈ 0
     if (typeof appConfig !== 'undefined' && appConfig && appConfig.altimeterDatum === 'auto' &&
         typeof sgGeoidHeight === 'function') {
@@ -13412,11 +13444,13 @@ function altRenderCalInfo() {
   var info = altDisplayInfo()
   var sel = $('altDatumSel')
   if (sel) sel.value = (typeof appConfig !== 'undefined' && appConfig && appConfig.altimeterDatum) || 'auto'
+  var autoChk = $('altAutoCalChk')
+  if (autoChk) autoChk.checked = !!(typeof appConfig !== 'undefined' && appConfig && appConfig.altimeterAutoCal === true)
   var el = $('altCalInfo')
   if (el) {
     var cal = s.calibration
     if (!cal || cal.offsetM == null || !isFinite(cal.offsetM)) {
-      el.textContent = '当前未校准。在线时可用 DEM 自动校准，或输入已知海拔；校准优先于 EGM96。'
+      el.textContent = '当前未校准。默认不自动套用 DEM；可输入已知海拔，或手动用 DEM 校准（大偏移会先确认）。校准优先于 EGM96。'
     } else {
       var txt = '当前偏移 ' + (cal.offsetM >= 0 ? '+' : '') + cal.offsetM + ' m · ' +
         (cal.source === 'manual' ? '手动' : 'DEM')
@@ -13449,6 +13483,11 @@ function altRenderCalInfo() {
   lines.push('当前偏移：' + (s.calibration && s.calValid && s.calValid.valid
     ? (s.calibration.offsetM >= 0 ? '+' : '') + s.calibration.offsetM + ' m（' + (s.calibration.source === 'manual' ? '手动' : 'DEM') + '）'
     : '未校准'))
+  if (s.demSuggestion && s.demSuggestion.dem != null) {
+    var sug = s.demSuggestion
+    lines.push('DEM 建议：' + Math.round(sug.dem) + ' m（GPS ' + Math.round(sug.gps) + ' m，偏移 ' +
+      (sug.offset >= 0 ? '+' : '') + sug.offset + ' m，' + (sug.applied ? '已应用' : '未应用') + '）')
+  }
   diag.textContent = lines.join('\n')
 }
 
@@ -13458,6 +13497,18 @@ function altSetDatum(v) {
   if (typeof saveConfig === 'function') saveConfig()
   altResolveDatumMode()
   altUpdateGeoid()
+  altRender()
+}
+
+function altSetAutoCal(on) {
+  if (typeof appConfig === 'undefined' || !appConfig) return
+  appConfig.altimeterAutoCal = !!on
+  if (typeof saveConfig === 'function') saveConfig()
+  altState.autoCalAttempted = false
+  altState.autoCalScheduled = false
+  altState.calHint = on ? '已开启自动 DEM 校准（大偏移只给建议）' : '已关闭自动 DEM 校准'
+  if (on) altScheduleAutoCal()
+  if (typeof toast === 'function') toast(on ? '已开启自动 DEM 校准' : '已关闭自动 DEM 校准')
   altRender()
 }
 
