@@ -13126,6 +13126,7 @@ function altNewState() {
     lastFix: null,
     lastFixAlt: null,
     demSuggestion: null,
+    altPlaceholder: false,
     searchStartedAt: 0,
     watchdogTimer: null,
     watchdogCount: 0,
@@ -13310,9 +13311,9 @@ function altAutoCalibrate(force) {
         altRender()
         return
       }
-      var msg = 'DEM 海拔 ' + Math.round(dem) + ' m，当前 GPS ' + Math.round(gps) +
+      var msg = 'DEM 地形高程 ' + Math.round(dem) + ' m，当前 GPS ' + Math.round(gps) +
         ' m，偏移 ' + (off >= 0 ? '+' : '') + off.toFixed(1) + ' m。\n' +
-        '应用后显示 DEM 值；如果 DEM 与实地不符，请取消。'
+        'DEM 是地面地形，不代表楼层/设备高度；如果与实地不符，请取消。'
       if (typeof confirm === 'function' && !confirm(msg)) {
         altState.calHint = '已取消 DEM 校准'
         altRender()
@@ -13450,7 +13451,7 @@ function altRenderCalInfo() {
   if (el) {
     var cal = s.calibration
     if (!cal || cal.offsetM == null || !isFinite(cal.offsetM)) {
-      el.textContent = '当前未校准。默认不自动套用 DEM；可输入已知海拔，或手动用 DEM 校准（大偏移会先确认）。校准优先于 EGM96。'
+      el.textContent = '当前未校准。默认不自动套用 DEM（地形高程，非楼层）；可输入已知海拔，或手动用 DEM 校准（大偏移会先确认）。校准优先于 EGM96。'
     } else {
       var txt = '当前偏移 ' + (cal.offsetM >= 0 ? '+' : '') + cal.offsetM + ' m · ' +
         (cal.source === 'manual' ? '手动' : 'DEM')
@@ -13469,14 +13470,26 @@ function altRenderCalInfo() {
   if (!diag) return
   var raw = info.raw
   var n = info.n
-  if (n == null && typeof sgGeoidHeight === 'function' && s.lat != null && s.lng != null) n = sgGeoidHeight(s.lat, s.lng)
+  if (n == null && typeof sgGeoidHeight === 'function' && s.lat != null && s.lng != null) {
+    try { n = sgGeoidHeight(s.lat, s.lng) } catch (e) { n = null }
+  }
   var accV = (s.accuracy != null && isFinite(s.accuracy)) ? '±' + Math.round(s.accuracy) + ' m' : '未提供'
   var accH = (s.accuracyHoriz != null && isFinite(s.accuracyHoriz)) ? '±' + Math.round(s.accuracyHoriz) + ' m' : '未提供'
   var lines = []
-  lines.push('原始高度：' + (raw == null ? '—' : (Math.round(raw * 10) / 10) + ' m') + (info.usingLastFix ? '（上次读数）' : ''))
+  var rawNote = (raw === 0 && s.accuracy == null) ? '（高度精度未提供，可能为占位值）' : ''
+  lines.push('原始高度：' + (raw == null ? '—' : (Math.round(raw * 10) / 10) + ' m') + rawNote + (info.usingLastFix ? '（上次读数）' : ''))
   lines.push('精度：高度 ' + accV + ' / 水平 ' + accH)
+  lines.push('坐标：' + (s.lat != null && s.lng != null ? s.lat.toFixed(5) + ', ' + s.lng.toFixed(5) : '—（无有效坐标）'))
   lines.push('基准：' + altDatumModeText(s))
-  lines.push('EGM96 N：' + (n == null ? '—（未覆盖或未定位）' : (n >= 0 ? '+' : '') + n.toFixed(1) + ' m'))
+  var nText
+  if (n != null) nText = (n >= 0 ? '+' : '') + n.toFixed(1) + ' m'
+  else if (s.lat == null || s.lng == null) nText = '—（无有效坐标）'
+  else {
+    var ds = null
+    try { ds = (typeof sgGeoidDataset === 'function') ? sgGeoidDataset() : null } catch (e) {}
+    nText = ds ? '—（超出覆盖范围）' : '—（基准数据未加载）'
+  }
+  lines.push('EGM96 N：' + nText)
   var sea = null
   if (raw != null) sea = (s.datum === 'ellipsoid' && n != null) ? Math.round(raw - n) : Math.round(raw)
   lines.push('换算海平面：' + (sea == null ? '—' : sea + ' m'))
@@ -13485,7 +13498,7 @@ function altRenderCalInfo() {
     : '未校准'))
   if (s.demSuggestion && s.demSuggestion.dem != null) {
     var sug = s.demSuggestion
-    lines.push('DEM 建议：' + Math.round(sug.dem) + ' m（GPS ' + Math.round(sug.gps) + ' m，偏移 ' +
+    lines.push('DEM 地形建议：' + Math.round(sug.dem) + ' m（地形高程，非楼层；GPS ' + Math.round(sug.gps) + ' m，偏移 ' +
       (sug.offset >= 0 ? '+' : '') + sug.offset + ' m，' + (sug.applied ? '已应用' : '未应用') + '）')
   }
   diag.textContent = lines.join('\n')
@@ -14198,20 +14211,28 @@ function altOnPosition(pos) {
   var c = pos && pos.coords
   if (!c) return
   var now = (pos.timestamp && isFinite(pos.timestamp)) ? pos.timestamp : Date.now()
-  if (isFinite(c.latitude)) altState.lat = c.latitude
-  if (isFinite(c.longitude)) altState.lng = c.longitude
-  altState.accuracyHoriz = (c.accuracy != null && isFinite(c.accuracy) && c.accuracy > 0) ? c.accuracy : null
+  if (!isFinite(c.latitude) || !isFinite(c.longitude)) return   // 无有效坐标的“定位”不参与海拔计算
+  altState.lat = c.latitude
+  altState.lng = c.longitude
+  var horizAcc = (c.accuracy != null && isFinite(c.accuracy) && c.accuracy > 0) ? c.accuracy : null
+  var altAcc = (c.altitudeAccuracy != null && isFinite(c.altitudeAccuracy) && c.altitudeAccuracy > 0)
+    ? c.altitudeAccuracy : null
+  altState.accuracyHoriz = horizAcc
   altUpdateGeoid()
   altState.speed = isFinite(c.speed) ? c.speed : null
   altUpdateMovement(altState.lat, altState.lng, now, altState.speed)
   var alt = c.altitude
-  if (alt == null || !isFinite(alt)) {
+  // 部分浏览器/室内网络定位返回 altitude=0 且两项精度都缺失：这是占位值，不是真实海拔
+  var altPlaceholder = (alt === 0 && altAcc == null && horizAcc == null)
+  if (alt == null || !isFinite(alt) || altPlaceholder) {
     altState.nullAltStreak++
     altState.noAltitude = true
+    altState.altPlaceholder = altPlaceholder
+    altState.accuracy = altAcc
     altState.status = 'no-altitude'
     altState.lastFixAt = now
     altState.stale = false
-    altState.hint = ''
+    altState.hint = altPlaceholder ? '设备返回 0m 但未提供高度/水平精度，可能是占位值' : ''
     altState.error = ''
     altState.usingLastFix = altState.smooth == null && !!altState.lastFix
     altClearFixTimers()
@@ -14222,12 +14243,12 @@ function altOnPosition(pos) {
   }
   altState.nullAltStreak = 0
   altState.noAltitude = false
+  altState.altPlaceholder = false
   altState.usingLastFix = false
   var dt = altState.lastFixAt ? (now - altState.lastFixAt) / 1000 : 1
   dt = Math.max(0.2, Math.min(10, dt))
   altState.rawAlt = alt
-  altState.accuracy = (c.altitudeAccuracy != null && isFinite(c.altitudeAccuracy) && c.altitudeAccuracy > 0)
-    ? c.altitudeAccuracy : null
+  altState.accuracy = altAcc
   altState.kalman = altimeterKalman(altState.kalman, alt, altState.accuracy, dt)
   altState.smooth = altState.kalman.x
   if (altState.startAlt == null) altState.startAlt = altState.smooth
@@ -14408,6 +14429,7 @@ function altStatusText() {
   if (s.status === 'unsupported') return '当前浏览器不支持定位'
   if (s.stale && s.lastFixAt && s.watching) return '数据陈旧（超过 30 秒无新定位）'
   if (s.status === 'no-altitude') {
+    if (s.altPlaceholder) return '设备返回 0m 但未提供高度精度，可能是占位值（室内/网络定位常见）；请到开阔处或手动校准'
     var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || ''
     var ios = /iPhone|iPad|iPod|Macintosh/i.test(ua)
     return '已定位，但设备未提供高度' + (ios ? '（iOS WebKit 可能不向网页暴露高度）' : '（请检查系统 / 浏览器「精确位置」开关）')
@@ -14422,8 +14444,9 @@ function altStatusText() {
   if (s.status === 'paused') return '已暂停'
   if (s.calHint) return s.calHint
   if (s.status === 'tracking') {
-    if (s.accuracyHoriz != null && s.accuracyHoriz > 100) return '粗略定位 · 可能来自网络（水平 ±' + Math.round(s.accuracyHoriz) + ' m）'
-    if (s.accuracyHoriz != null && s.accuracyHoriz > 30) return '弱信号（水平 ±' + Math.round(s.accuracyHoriz) + ' m）'
+    if (s.accuracyHoriz == null) return '定位精度未提供（无法判断是否 GPS 级，可能为粗略定位）'
+    if (s.accuracyHoriz > 100) return '粗略定位 · 可能来自网络（水平 ±' + Math.round(s.accuracyHoriz) + ' m）'
+    if (s.accuracyHoriz > 30) return '弱信号（水平 ±' + Math.round(s.accuracyHoriz) + ' m）'
     return ''
   }
   if (s.status === 'acquiring') {
