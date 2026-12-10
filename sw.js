@@ -6,7 +6,7 @@
  * ============================================================ */
 'use strict'
 
-var CACHE_NAME = 'sheepgear-v5'
+var CACHE_NAME = 'sheepgear-v6'
 /* 静态资源：多文件版与单文件版均覆盖（相对当前目录） */
 var PRECACHE = [
   './',
@@ -16,6 +16,8 @@ var PRECACHE = [
   './css/app.css',
   './js/altimeter.js',
   './js/county-cn.js',
+  './js/geoid-cn.js',
+  './js/geoid.js',
   './js/catalog.js',
   './js/html2canvas.min.js',
   './manifest.webmanifest',
