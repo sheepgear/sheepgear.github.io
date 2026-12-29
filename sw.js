@@ -13,7 +13,8 @@
  * ============================================================ */
 'use strict'
 
-var CACHE_NAME = 'sheepgear-7b44e6ac0cef' // @build-cache-name（bundle 自动改写，勿手改格式）
+var CACHE_NAME = 'sheepgear-75d73f8e1df0' // @build-cache-name（bundle 自动改写，勿手改格式）
+var TILE_CACHE = 'sheepgear-tiles-v1'     // 用户手动打包的离线地形/DEM 瓦片库（跨版本保留，不被更新清空）
 var CACHE_PREFIX = 'sheepgear-'
 var NAV_TIMEOUT = 3000
 
@@ -63,6 +64,7 @@ var PRECACHE_MULTI = [
 
 /* 第三方白名单主机：缓存优先（含 opaque） */
 var LIB_HOSTS = ['cdn.jsdelivr.net', 'registry.npmmirror.com', 'unpkg.com', 'fonts.googleapis.com', 'fonts.gstatic.com', 'api.fontshare.com', 'cdn.fontshare.com']
+var TILE_HOSTS = ['server.arcgisonline.com', 'tile.opentopomap.org', 's3.amazonaws.com']
 var STATIC_RE = /\.(html?|css|js|mjs|json|webmanifest|png|jpe?g|svg|gif|ico|webp|woff2?)$/i
 
 function abs(u) { return new URL(u, self.location.href).href }
@@ -116,8 +118,8 @@ self.addEventListener('install', function (event) {
 self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
-      // 只清理本应用的旧缓存（github.io 同源下可能还有其他项目的缓存）
-      return Promise.all(keys.filter(function (k) { return k !== CACHE_NAME && k.indexOf(CACHE_PREFIX) === 0 }).map(function (k) { return caches.delete(k) }))
+      // 只清理本应用的旧静态缓存；保留用户手动缓存的离线地形包 TILE_CACHE
+      return Promise.all(keys.filter(function (k) { return k !== CACHE_NAME && k !== TILE_CACHE && k.indexOf(CACHE_PREFIX) === 0 }).map(function (k) { return caches.delete(k) }))
     }).then(function () { return self.clients.claim() })
   )
 })
@@ -216,6 +218,16 @@ self.addEventListener('fetch', function (event) {
 
   if (LIB_HOSTS.indexOf(url.hostname) >= 0) {
     event.respondWith(handleLib(req))
+    return
   }
-  // 其余（天气/地理 API、地图瓦片等）不拦截：保持在线语义，由应用层 IndexedDB 兜底
+
+  if (TILE_HOSTS.indexOf(url.hostname) >= 0 || /\.is\.autonavi\.com$/i.test(url.hostname)) {
+    event.respondWith(
+      caches.open(TILE_CACHE).then(function (c) { return c.match(req) }).then(function (hit) {
+        if (hit) return hit
+        return fetch(req)
+      }).catch(function () { return fallback(504) })
+    )
+  }
+  // 其余（天气/地理 API 等）不拦截：保持在线语义，由应用层 IndexedDB 兜底
 })
