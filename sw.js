@@ -13,7 +13,7 @@
  * ============================================================ */
 'use strict'
 
-var CACHE_NAME = 'sheepgear-3e159a25ef87' // @build-cache-name（bundle 自动改写，勿手改格式）
+var CACHE_NAME = 'sheepgear-7b44e6ac0cef' // @build-cache-name（bundle 自动改写，勿手改格式）
 var CACHE_PREFIX = 'sheepgear-'
 var NAV_TIMEOUT = 3000
 
