@@ -225,12 +225,18 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 }
                 filePathCallback = filePathCb;
                 try {
-                    Intent intent = params != null ? params.createIntent() : new Intent(Intent.ACTION_GET_CONTENT);
-                    if (params == null) {
-                        intent.addCategory(Intent.CATEGORY_OPENABLE);
-                        intent.setType("*/*");
+                    // 注意：安卓系统 MimeTypeMap 不识别 .pem / .gpx / .kmz 等专业扩展名（系统与微信常标为 application/octet-stream），
+                    // 若直接调用 params.createIntent()，WebView 会将 accept=".pem,text/plain" 锁死为 text/plain，导致 .pem 文件在选择器中变灰无法点击！
+                    // 因此仅纯图片上传限定 image/*，其余一律开启 ACTION_GET_CONTENT + CATEGORY_OPENABLE + */* 全类型放行。
+                    boolean imageOnly = false;
+                    if (params != null && params.getAcceptTypes() != null && params.getAcceptTypes().length == 1) {
+                        String t0 = params.getAcceptTypes()[0];
+                        imageOnly = t0 != null && t0.startsWith("image/");
                     }
-                    startActivityForResult(intent, REQ_FILE_CHOOSER);
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType(imageOnly ? "image/*" : "*/*");
+                    startActivityForResult(Intent.createChooser(intent, "选择文件"), REQ_FILE_CHOOSER);
                     return true;
                 } catch (Exception e) {
                     filePathCallback = null;
@@ -833,6 +839,18 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         if (requestCode == REQ_FILE_CHOOSER) {
             if (filePathCallback != null) {
                 Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                if (results != null && webView != null) {
+                    for (Uri u : results) {
+                        if (u != null && "file".equalsIgnoreCase(u.getScheme())) {
+                            // 兼容部分国产 ROM 文件管理器返回 file:// 而非 content:// URI 的读取窗口
+                            webView.getSettings().setAllowFileAccess(true);
+                            mainHandler.postDelayed(() -> {
+                                if (webView != null) webView.getSettings().setAllowFileAccess(false);
+                            }, 5000L);
+                            break;
+                        }
+                    }
+                }
                 filePathCallback.onReceiveValue(results);
                 filePathCallback = null;
             }
