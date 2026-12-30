@@ -13,7 +13,7 @@
  * ============================================================ */
 'use strict'
 
-var CACHE_NAME = 'sheepgear-cc130dfd80b5' // @build-cache-name（bundle 自动改写，勿手改格式）
+var CACHE_NAME = 'sheepgear-37b643953da7' // @build-cache-name（bundle 自动改写，勿手改格式）
 var TILE_CACHE = 'sheepgear-tiles-v1'     // 用户手动打包的离线地形/DEM 瓦片库（跨版本保留，不被更新清空）
 var CACHE_PREFIX = 'sheepgear-'
 var NAV_TIMEOUT = 3000

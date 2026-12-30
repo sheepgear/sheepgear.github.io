@@ -1,16 +1,42 @@
 {
-  "name": "SHEEP🐏GEAR · 天气驱动徒步装备清单",
+  "id": "./",
+  "name": "SHEEP🐏GEAR · 户外气象与装备工作台",
   "short_name": "SHEEPGEAR",
-  "description": "重装户外天气 + 装备工具：按天气选装备、逐日风险、分享卡",
+  "description": "离线实时海拔、多源山区气象、UL 三分法装备配重与留守安全报备工具",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#131B15",
   "theme_color": "#131B15",
+  "categories": ["weather", "navigation", "sports"],
+  "prefer_related_applications": false,
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "实时海拔高度",
+      "short_name": "实时海拔",
+      "description": "直接打开离线 GPS / 气压实时海拔仪表",
+      "url": "./?open=altimeter",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "装备与配重",
+      "short_name": "装备配重",
+      "description": "打开 UL 三分法装备配重与缺漏核查",
+      "url": "./?open=gear",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "查山区天气",
+      "short_name": "山区气象",
+      "description": "查看逐日气象指标与三层穿衣建议",
+      "url": "./?open=wx",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
   ]
 }

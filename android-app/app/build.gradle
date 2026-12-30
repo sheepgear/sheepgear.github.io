@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application'
+}
+
+def runNum = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger()
+def ksPath = System.getenv("KEYSTORE_FILE")
+
+android {
+    namespace 'io.github.sheepgear'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "io.github.sheepgear"
+        minSdk 24
+        targetSdk 34
+        versionCode runNum
+        versionName "2.0.${runNum}"
+    }
+
+    signingConfigs {
+        release {
+            if (ksPath != null && !ksPath.isEmpty() && file(ksPath).exists()) {
+                storeFile file(ksPath)
+                storePassword System.getenv("KEYSTORE_PASSWORD") ?: "sheepgear2026"
+                keyAlias System.getenv("KEY_ALIAS") ?: "sheepgear"
+                keyPassword System.getenv("KEY_PASSWORD") ?: "sheepgear2026"
+                v1SigningEnabled true
+                v2SigningEnabled true
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (ksPath != null && !ksPath.isEmpty() && file(ksPath).exists()) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.11.0'
+}
