@@ -13,7 +13,7 @@
  * ============================================================ */
 'use strict'
 
-var CACHE_NAME = 'sheepgear-75d73f8e1df0' // @build-cache-name（bundle 自动改写，勿手改格式）
+var CACHE_NAME = 'sheepgear-df2256a4d777' // @build-cache-name（bundle 自动改写，勿手改格式）
 var TILE_CACHE = 'sheepgear-tiles-v1'     // 用户手动打包的离线地形/DEM 瓦片库（跨版本保留，不被更新清空）
 var CACHE_PREFIX = 'sheepgear-'
 var NAV_TIMEOUT = 3000
@@ -37,6 +37,7 @@ var PRECACHE_MULTI = [
   './js/vendor/jszip.min.js?v=3.10.1',
   './js/vendor/qrcode.min.js?v=1.4.4',
   './js/libload.js?v=1',
+  './js/store.js?v=1',
   './js/geo.js?v=2',
   './js/gpx.js?v=2',
   './js/geocode.js?v=4',
