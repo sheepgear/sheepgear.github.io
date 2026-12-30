@@ -20,19 +20,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Stage offline single-file HTML & launcher icons into Android assets
+      - name: Set up Node.js for SGV1 binary asset encryption
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Encrypt offline single-file HTML into SGV1 binary vault & stage icons
         run: |
           mkdir -p android-app/app/src/main/assets/js
           mkdir -p android-app/app/src/main/assets/icons
           mkdir -p android-app/app/src/main/res/mipmap-xxxhdpi
           mkdir -p android-app/app/src/main/res/mipmap-xhdpi
+          rm -f android-app/app/src/main/assets/index.html
 
+          SRC_HTML=""
           if [ -f "index.html" ]; then
-            cp index.html android-app/app/src/main/assets/index.html
+            SRC_HTML="index.html"
           elif [ -f "SHEEPGEAR-单文件.html" ]; then
-            cp "SHEEPGEAR-单文件.html" android-app/app/src/main/assets/index.html
+            SRC_HTML="SHEEPGEAR-单文件.html"
           else
             echo "Error: index.html or SHEEPGEAR-单文件.html not found!"
+            exit 1
+          fi
+
+          if [ -f "tools/encrypt-apk-asset.js" ]; then
+            node tools/encrypt-apk-asset.js "$SRC_HTML" android-app/app/src/main/assets/sg.dat --verify
+          elif [ ! -f "android-app/app/src/main/assets/sg.dat" ]; then
+            echo "Error: tools/encrypt-apk-asset.js and pre-encrypted sg.dat both missing!"
             exit 1
           fi
 

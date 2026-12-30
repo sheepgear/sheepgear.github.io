@@ -4,6 +4,7 @@ plugins {
 
 def runNum = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger()
 def ksPath = System.getenv("KEYSTORE_FILE")
+def certPin = (System.getenv("ANDROID_CERT_SHA256") ?: "").trim()
 
 android {
     namespace 'io.github.sheepgear'
@@ -15,6 +16,7 @@ android {
         targetSdk 34
         versionCode runNum
         versionName "2.0.${runNum}"
+        resValue "string", "expected_cert_sha256", "\"${certPin}\""
     }
 
     signingConfigs {
@@ -32,8 +34,9 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
-            shrinkResources false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (ksPath != null && !ksPath.isEmpty() && file(ksPath).exists()) {
                 signingConfig signingConfigs.release
             }

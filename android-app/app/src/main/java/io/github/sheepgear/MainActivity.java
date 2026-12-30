@@ -8,8 +8,11 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.graphics.Color;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -28,6 +31,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.view.View;
 import android.view.WindowManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
@@ -44,16 +48,21 @@ import androidx.webkit.WebViewAssetLoader;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -86,6 +95,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
     private final AtomicBoolean otaChecking = new AtomicBoolean(false);
     private long lastAutoOtaCheckMs = 0;
+    private long lastBackPressMs = 0L;
     private String bundledBuildHash = "";
 
     private GeolocationPermissions.Callback pendingGeoCallback;
@@ -100,7 +110,27 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         getWindow().setStatusBarColor(Color.parseColor("#131B15"));
         getWindow().setNavigationBarColor(Color.parseColor("#131B15"));
 
-        // 校验 APK 安装包版本：若用户覆盖安装了新版 APK，清理旧 OTA 缓存以优先采用新 APK 内置基底
+        // 严禁通过 USB chrome://inspect 远程附加调试提取运行时 DOM 与内存源码
+        WebView.setWebContentsDebuggingEnabled(false);
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#131B15"));
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
+        setContentView(webView);
+
+        // 防二次打包/改名换壳自检锁（校验应用包名、非调试态与数字签名证书）
+        if (!verifyAppIntegrity()) {
+            webView.loadDataWithBaseURL(null,
+                    "<html><body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#131B15;color:#EDE8DC;font-family:sans-serif;padding:24px;text-align:center'>"
+                            + "<div><h3 style='color:#E09F3E'>⚠ 安装包完整性校验未通过</h3>"
+                            + "<p style='opacity:.82;font-size:14px;line-height:1.7'>检测到当前 APK 被二次修改、重命名或使用了非官方重打包签名，安全保护锁已触发。<br>请从官方渠道获取正版 SHEEPGEAR。</p></div></body></html>",
+                    "text/html", "UTF-8", null);
+            return;
+        }
+
+        // 校验 APK 安装包版本：若用户覆盖安装了新版 APK，清理旧 OTA 缓存以优先采用新 APK 内置加密基底
         syncBundledApkVersion();
 
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
@@ -108,10 +138,6 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
             pressureSensor = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
         }
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-
-        webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#131B15"));
-        setContentView(webView);
 
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -129,12 +155,18 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 .setDomain("appassets.androidplatform.net")
                 .addPathHandler("/", path -> {
                     if (path == null || path.isEmpty() || "index.html".equals(path)) {
-                        File ota = getOtaHtmlFile();
-                        if (ota.isFile() && ota.length() >= MIN_HTML_BYTES) {
-                            try {
-                                return new WebResourceResponse("text/html", "UTF-8", new FileInputStream(ota));
-                            } catch (Exception ignored) {}
-                        }
+                        try {
+                            InputStream otaIn = openOtaHtmlStream();
+                            if (otaIn != null) {
+                                return new WebResourceResponse("text/html", "UTF-8", otaIn);
+                            }
+                        } catch (Exception ignored) {}
+                        try {
+                            InputStream bundledIn = openBundledHtmlStream();
+                            if (bundledIn != null) {
+                                return new WebResourceResponse("text/html", "UTF-8", bundledIn);
+                            }
+                        } catch (Exception ignored) {}
                         return assetsHandler.handle("index.html");
                     }
                     return assetsHandler.handle(path);
@@ -214,7 +246,171 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         mainHandler.postDelayed(() -> checkAndDownloadOtaAsync(false), 2200L);
     }
 
-    /* ---------------- OTA 无线自动热更新引擎（SHA-256 防劫持校验 + 原子替换 + 同源零丢数据） ---------------- */
+    /* ---------------- 原生防逆向加密金库（SGV1 SHA-256 CTR 内存流式解密）+ 防二次打包签名自检 ---------------- */
+
+    private static String expectedPkg() {
+        // 动态还原 "io.github.sheepgear"，防 MT 管理器一键字符串替换绕过包名锁
+        int[] codes = {105, 111, 46, 103, 105, 116, 104, 117, 98, 46, 115, 104, 101, 101, 112, 103, 101, 97, 114};
+        char[] ch = new char[codes.length];
+        for (int i = 0; i < codes.length; i++) ch[i] = (char) codes[i];
+        return new String(ch);
+    }
+
+    private static String vaultSalt() {
+        int[] codes = {50, 48, 50, 54, 45, 65, 57, 70, 52, 45, 55, 67, 50, 69, 45, 68, 49, 56, 66};
+        char[] ch = new char[codes.length];
+        for (int i = 0; i < codes.length; i++) ch[i] = (char) codes[i];
+        return new String(ch);
+    }
+
+    private byte[] deriveNativeVaultKey() throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        String seed = "SG-NATIVE-VAULT::" + getPackageName() + "::" + vaultSalt();
+        return md.digest(seed.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private boolean verifyAppIntegrity() {
+        try {
+            // 1. 包名锁：一旦被克隆改包名，直接拦截（且密钥派生亦自动失效）
+            if (!expectedPkg().equals(getPackageName())) return false;
+            // 2. 禁止二次注入 android:debuggable="true"
+            if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) return false;
+            // 3. X.509 签名证书校验：拦截 MT管理器 / NP管理器 / Apktool / Android Debug 测试签名证书
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+                SigningInfo si = pi.signingInfo;
+                if (si != null) {
+                    sigs = si.hasMultipleSigners() ? si.getApkContentsSigners() : si.getSigningCertificateHistory();
+                }
+            } else {
+                @SuppressWarnings("deprecation")
+                PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES);
+                sigs = pi.signatures;
+            }
+            if (sigs == null || sigs.length == 0 || sigs[0] == null) return false;
+            byte[] certBytes = sigs[0].toByteArray();
+            String certSha256 = toHex(MessageDigest.getInstance("SHA-256").digest(certBytes));
+
+            int pinResId = getResources().getIdentifier("expected_cert_sha256", "string", getPackageName());
+            String pinned = pinResId != 0 ? getString(pinResId).trim().replace(":", "") : "";
+            if (!pinned.isEmpty() && !pinned.equalsIgnoreCase(certSha256)) {
+                return false;
+            }
+
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            X509Certificate cert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(certBytes));
+            String dn = cert.getSubjectX500Principal().getName().toUpperCase(Locale.ROOT);
+            if (dn.contains("ANDROID DEBUG") || dn.contains("APKTOOL") || dn.contains("MT MANAGER")) {
+                return false;
+            }
+            return dn.contains("SHEEPGEAR") || !pinned.isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 内存流式解密输入流：磁盘/APK 内全程密文，仅在 WebView 读取时按 32B 块实时异或还原，零明文落盘 */
+    private static final class SgCtrCipherInputStream extends InputStream {
+        private final InputStream src;
+        private final byte[] blockIn = new byte[52]; // 32B key + 16B iv + 4B counter
+        private final MessageDigest sha;
+        private byte[] ks = new byte[32];
+        private int ksPos = 32;
+        private int counter = 0;
+
+        SgCtrCipherInputStream(InputStream raw, byte[] masterKey, byte[] iv) throws Exception {
+            this.src = raw;
+            this.sha = MessageDigest.getInstance("SHA-256");
+            System.arraycopy(masterKey, 0, blockIn, 0, 32);
+            System.arraycopy(iv, 0, blockIn, 32, 16);
+        }
+
+        private void nextKeystreamBlock() {
+            blockIn[48] = (byte) ((counter >>> 24) & 0xff);
+            blockIn[49] = (byte) ((counter >>> 16) & 0xff);
+            blockIn[50] = (byte) ((counter >>> 8) & 0xff);
+            blockIn[51] = (byte) (counter & 0xff);
+            counter++;
+            sha.reset();
+            ks = sha.digest(blockIn);
+            ksPos = 0;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = src.read();
+            if (b < 0) return -1;
+            if (ksPos >= 32) nextKeystreamBlock();
+            return (b ^ (ks[ksPos++] & 0xff)) & 0xff;
+        }
+
+        @Override
+        public int read(byte[] buf, int off, int len) throws IOException {
+            int n = src.read(buf, off, len);
+            if (n <= 0) return n;
+            for (int i = 0; i < n; i++) {
+                if (ksPos >= 32) nextKeystreamBlock();
+                buf[off + i] = (byte) (buf[off + i] ^ ks[ksPos++]);
+            }
+            return n;
+        }
+
+        @Override
+        public void close() throws IOException {
+            src.close();
+        }
+    }
+
+    private InputStream openSgDatStream(InputStream raw) throws Exception {
+        byte[] hdr = new byte[20];
+        int got = 0;
+        while (got < 20) {
+            int n = raw.read(hdr, got, 20 - got);
+            if (n < 0) {
+                raw.close();
+                throw new IOException("Truncated SGV1 header");
+            }
+            got += n;
+        }
+        if (hdr[0] != 'S' || hdr[1] != 'G' || hdr[2] != 'V' || hdr[3] != '1') {
+            raw.close();
+            throw new IOException("Invalid SGV1 magic");
+        }
+        byte[] iv = new byte[16];
+        System.arraycopy(hdr, 4, iv, 0, 16);
+        return new SgCtrCipherInputStream(raw, deriveNativeVaultKey(), iv);
+    }
+
+    private InputStream openBundledHtmlStream() {
+        try {
+            return openSgDatStream(getAssets().open("sg.dat"));
+        } catch (Exception ignored) {}
+        try {
+            return getAssets().open("index.html");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private InputStream openOtaHtmlStream() {
+        File otaDat = getOtaVaultFile();
+        if (otaDat.isFile() && otaDat.length() >= MIN_HTML_BYTES) {
+            try {
+                return openSgDatStream(new FileInputStream(otaDat));
+            } catch (Exception ignored) {}
+        }
+        // 兼容升级前旧版遗留文件：读出后下次热更自动转为加密 ota.dat
+        File legacy = new File(getOtaDir(), "index.html");
+        if (legacy.isFile() && legacy.length() >= MIN_HTML_BYTES) {
+            try {
+                return new FileInputStream(legacy);
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    /* ---------------- OTA 无线自动热更新引擎（SHA-256 防劫持校验 + 落盘全加密存储 + 同源零丢数据） ---------------- */
 
     private File getOtaDir() {
         File dir = new File(getFilesDir(), "ota");
@@ -222,8 +418,22 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         return dir;
     }
 
-    private File getOtaHtmlFile() {
-        return new File(getOtaDir(), "index.html");
+    private File getOtaVaultFile() {
+        return new File(getOtaDir(), "ota.dat");
+    }
+
+    private boolean hasValidOtaFile() {
+        File f = getOtaVaultFile();
+        if (f.isFile() && f.length() >= MIN_HTML_BYTES) return true;
+        File legacy = new File(getOtaDir(), "index.html");
+        return legacy.isFile() && legacy.length() >= MIN_HTML_BYTES;
+    }
+
+    private void clearOtaFiles() {
+        File f = getOtaVaultFile();
+        if (f.exists()) f.delete();
+        File legacy = new File(getOtaDir(), "index.html");
+        if (legacy.exists()) legacy.delete();
     }
 
     private String readHeadSnippet(InputStream is, int maxBytes) {
@@ -248,9 +458,13 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     }
 
     private void syncBundledApkVersion() {
-        try (InputStream is = getAssets().open("index.html")) {
-            String head = readHeadSnippet(is, 2048);
-            bundledBuildHash = extractRegexGroup(BUILD_META_RE, head);
+        try (InputStream is = openBundledHtmlStream()) {
+            if (is != null) {
+                String head = readHeadSnippet(is, 2048);
+                bundledBuildHash = extractRegexGroup(BUILD_META_RE, head);
+            } else {
+                bundledBuildHash = "";
+            }
         } catch (Exception e) {
             bundledBuildHash = "";
         }
@@ -261,8 +475,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
             long savedVer = sp.getLong("apk_ver", -1L);
             String savedBundled = sp.getString("bundled_build", "");
             if (savedVer != curVer || (!bundledBuildHash.isEmpty() && !bundledBuildHash.equals(savedBundled))) {
-                File ota = getOtaHtmlFile();
-                if (ota.exists()) ota.delete();
+                clearOtaFiles();
                 sp.edit()
                         .putLong("apk_ver", curVer)
                         .putString("bundled_build", bundledBuildHash)
@@ -274,13 +487,12 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     }
 
     private String getActiveBuildHash() {
-        File ota = getOtaHtmlFile();
-        if (ota.isFile() && ota.length() >= MIN_HTML_BYTES) {
+        if (hasValidOtaFile()) {
             SharedPreferences sp = getSharedPreferences(PREF_OTA, MODE_PRIVATE);
             String b = sp.getString("ota_build", "");
             if (b != null && !b.isEmpty()) return b;
-            try (InputStream is = new FileInputStream(ota)) {
-                return extractRegexGroup(BUILD_META_RE, readHeadSnippet(is, 2048));
+            try (InputStream is = openOtaHtmlStream()) {
+                if (is != null) return extractRegexGroup(BUILD_META_RE, readHeadSnippet(is, 2048));
             } catch (Exception ignored) {}
         }
         return bundledBuildHash != null ? bundledBuildHash : "";
@@ -414,22 +626,49 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                     throw new RuntimeException("HTTP " + htmlConn.getResponseCode());
                 }
 
-                File tmpFile = new File(getOtaDir(), "index.html.tmp");
+                File tmpFile = new File(getOtaDir(), "ota.dat.tmp");
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
                 StringBuilder headCheck = new StringBuilder();
                 long written = 0L;
+                byte[] otaIv = new byte[16];
+                new SecureRandom().nextBytes(otaIv);
 
                 try (InputStream in = htmlConn.getInputStream();
                      FileOutputStream fos = new FileOutputStream(tmpFile)) {
-                    byte[] buf = new byte[16384];
+                    // 写入 SGV1 加密头 + 16B 随机 IV，随后边校验明文 SHA-256 边实时加密落盘，绝不留明文在手机存储
+                    fos.write(new byte[]{'S', 'G', 'V', '1'});
+                    fos.write(otaIv);
+                    byte[] encBuf = new byte[16384];
+                    byte[] plainBuf = new byte[16384];
+                    byte[] blockIn = new byte[52];
+                    System.arraycopy(deriveNativeVaultKey(), 0, blockIn, 0, 32);
+                    System.arraycopy(otaIv, 0, blockIn, 32, 16);
+                    MessageDigest ctrSha = MessageDigest.getInstance("SHA-256");
+                    byte[] ks = new byte[32];
+                    int ksPos = 32;
+                    int counter = 0;
+
                     int n;
-                    while ((n = in.read(buf)) > 0) {
-                        fos.write(buf, 0, n);
-                        md.update(buf, 0, n);
+                    while ((n = in.read(plainBuf)) > 0) {
+                        md.update(plainBuf, 0, n);
                         if (headCheck.length() < 2048) {
                             int take = Math.min(n, 2048 - headCheck.length());
-                            headCheck.append(new String(buf, 0, take, StandardCharsets.UTF_8));
+                            headCheck.append(new String(plainBuf, 0, take, StandardCharsets.UTF_8));
                         }
+                        for (int i = 0; i < n; i++) {
+                            if (ksPos >= 32) {
+                                blockIn[48] = (byte) ((counter >>> 24) & 0xff);
+                                blockIn[49] = (byte) ((counter >>> 16) & 0xff);
+                                blockIn[50] = (byte) ((counter >>> 8) & 0xff);
+                                blockIn[51] = (byte) (counter & 0xff);
+                                counter++;
+                                ctrSha.reset();
+                                ks = ctrSha.digest(blockIn);
+                                ksPos = 0;
+                            }
+                            encBuf[i] = (byte) (plainBuf[i] ^ ks[ksPos++]);
+                        }
+                        fos.write(encBuf, 0, n);
                         written += n;
                     }
                     fos.getFD().sync();
@@ -445,7 +684,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                     throw new RuntimeException("完整性校验未通过");
                 }
 
-                File destFile = getOtaHtmlFile();
+                File destFile = getOtaVaultFile();
                 if (destFile.exists() && !destFile.delete()) {
                     // 覆盖兜底
                 }
@@ -458,6 +697,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                     }
                     tmpFile.delete();
                 }
+                File legacyPlain = new File(getOtaDir(), "index.html");
+                if (legacyPlain.exists()) legacyPlain.delete();
 
                 if (remoteUpdatedAt.isEmpty()) {
                     remoteUpdatedAt = extractRegexGroup(LASTMOD_META_RE, headCheck.toString());
@@ -635,13 +876,22 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 "if(typeof altOpen!=='undefined'&&altOpen&&typeof closeAltimeter==='function'){closeAltimeter();return '1';}" +
                 "var m=document.querySelector('.cfg.open');if(m&&typeof closeCfg==='function'){closeCfg(m);return '1';}" +
                 "var cp=document.getElementById('cpOverlay');if(cp&&cp.style.display!=='none'&&typeof cpClose==='function'){cpClose();return '1';}" +
+                "var pop=document.getElementById('cardCfgPop');if(pop&&pop.classList.contains('open')){pop.classList.remove('open');return '1';}" +
+                "var bb=document.getElementById('wsBrandBox');if(bb&&bb.innerHTML){bb.innerHTML='';return '1';}" +
+                "if(typeof wkSplit!=='undefined'&&!wkSplit&&typeof wkActive!=='undefined'&&wkActive!=='plan'&&typeof switchWorkspace==='function'){switchWorkspace('plan');return '1';}" +
                 "return '0';})()",
                 value -> {
                     if (!"\"1\"".equals(value)) {
                         if (webView != null && webView.canGoBack()) {
                             webView.goBack();
                         } else {
-                            finish();
+                            long now = System.currentTimeMillis();
+                            if (now - lastBackPressMs < 2000L) {
+                                finish();
+                            } else {
+                                lastBackPressMs = now;
+                                Toast.makeText(MainActivity.this, "再滑动一次返回键退出 SHEEPGEAR", Toast.LENGTH_SHORT).show();
+                            }
                         }
                     }
                 });
@@ -665,8 +915,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         public String getOtaInfoJson() {
             try {
                 SharedPreferences sp = getSharedPreferences(PREF_OTA, MODE_PRIVATE);
-                File ota = getOtaHtmlFile();
-                boolean hasOta = ota.isFile() && ota.length() >= MIN_HTML_BYTES;
+                boolean hasOta = hasValidOtaFile();
                 JSONObject j = new JSONObject();
                 j.put("activeBuild", getActiveBuildHash());
                 j.put("bundledBuild", bundledBuildHash == null ? "" : bundledBuildHash);
@@ -695,8 +944,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         @JavascriptInterface
         public void resetToBundled() {
             mainHandler.post(() -> {
-                File ota = getOtaHtmlFile();
-                if (ota.exists()) ota.delete();
+                clearOtaFiles();
                 getSharedPreferences(PREF_OTA, MODE_PRIVATE).edit()
                         .remove("ota_build")
                         .remove("ota_updated_at")
